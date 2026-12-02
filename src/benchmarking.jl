@@ -1,6 +1,7 @@
 export run_sims
 export run_thread_speedup
 export run_peak_memory
+export run_throughput
 export summarize_benchmarks
 export plot_benchmarks
 export plot_thread_speedup
@@ -82,15 +83,20 @@ _population_name(p::Integer) = "Size_$p"
 _population_type(::AbstractString) = "Gesyland"
 _population_type(::Integer) = "Synthetic"
 
-# config (`nothing`: GEMS defaults) with 0.1 % initial infections, run for 365 days
-_benchmark_simulation(configfile; kwargs...) = Simulation(;
-    (isnothing(configfile) ? (;) : (configfile = configfile,))...,
-    infected_fraction = 0.001, stop_criterion = TimesUp(limit = 365), kwargs...)
+# config (`nothing`: GEMS defaults) with 0.1 % initial infections, run for 365 days; `mixing`
+# (`MUNICIPALITY_MIXING`, `nothing`: as in the config) replaces the municipality contact sampling
+# (on-the-fly populations have no municipalities)
+function _benchmark_simulation(configfile, mixing; kwargs...)
+    sim = Simulation(; (isnothing(configfile) ? (;) : (configfile = configfile,))...,
+        infected_fraction = 0.001, stop_criterion = TimesUp(limit = 365), kwargs...)
+    isnothing(mixing) || isempty(settings(sim, Municipality)) || use_municipality_mixing!(sim, mixing)
+    return sim
+end
 
 # compiles both population paths (on-the-fly and population model) before anything is timed
-function _warm_up(configfile)
+function _warm_up(configfile, mixing)
     for kwargs in ((;), (population = "SL",))
-        sim = _benchmark_simulation(configfile; kwargs...)
+        sim = _benchmark_simulation(configfile, mixing; kwargs...)
         run!(sim)
         ResultData(sim)
     end
@@ -99,9 +105,9 @@ end
 
 # one timed run; initialization covers reading the (already downloaded) population and settings
 # files up to the ready simulation; live memory is measured after a full GC outside the timings
-function _timed_run(p, seed, configfile)
+function _timed_run(p, seed, configfile, mixing)
     GC.gc()
-    init_t = @timed _benchmark_simulation(configfile; seed = seed, _population_kwargs(p)...)
+    init_t = @timed _benchmark_simulation(configfile, mixing; seed = seed, _population_kwargs(p)...)
     sim = init_t.value
     sim_t = @timed run!(sim)
     GC.gc()
@@ -133,41 +139,42 @@ function _timed_run(p, seed, configfile)
 end
 
 """
-    run_sims(; populations = BENCHMARK_POPULATIONS, synthetic_sizes = BENCHMARK_SYNTHETIC_SIZES, num_runs = 11, configfile = BENCHMARK_CONFIG)
+    run_sims(; populations = BENCHMARK_POPULATIONS, synthetic_sizes = BENCHMARK_SYNTHETIC_SIZES, num_runs = 11, configfile = BENCHMARK_CONFIG,
+        mixing = nothing)
 
 Runs the benchmark `num_runs` times (random seeds 1 to `num_runs`) for each population model and
 on-the-fly population size, after a warm-up. Returns a DataFrame with one row per run.
 """
 function run_sims(; populations = BENCHMARK_POPULATIONS, synthetic_sizes = BENCHMARK_SYNTHETIC_SIZES, num_runs::Int = 11,
-    configfile = BENCHMARK_CONFIG)
+    configfile = BENCHMARK_CONFIG, mixing = nothing)
     # download population files before timing anything
     foreach(GEMS.obtain_remote_files, populations)
-    _warm_up(configfile)
-    rows = [_timed_run(p, seed, configfile) for p in vcat(populations, synthetic_sizes) for seed in 1:num_runs]
+    _warm_up(configfile, mixing)
+    rows = [_timed_run(p, seed, configfile, mixing) for p in vcat(populations, synthetic_sizes) for seed in 1:num_runs]
     return DataFrame(rows)
 end
 
 # timed runs of one Julia process for `run_thread_speedup`, written to `out`
-function _speedup_worker(populations, num_runs, out, configfile)
+function _speedup_worker(populations, num_runs, out, configfile, mixing)
     foreach(GEMS.obtain_remote_files, filter(p -> p isa AbstractString, populations))
-    _warm_up(configfile)
-    CSV.write(out, DataFrame([_timed_run(p, seed, configfile) for p in populations for seed in 1:num_runs]))
+    _warm_up(configfile, mixing)
+    CSV.write(out, DataFrame([_timed_run(p, seed, configfile, mixing) for p in populations for seed in 1:num_runs]))
 end
 
 """
     run_thread_speedup(; populations = ["RP"], threads = [1, 2, 4, 8, 16, 32, 64, 128], num_runs = 5, folder = mktempdir(),
-        configfile = BENCHMARK_CONFIG)
+        configfile = BENCHMARK_CONFIG, mixing = nothing)
 
 Runs the benchmark for each population with each number of threads, in one Julia process per
 thread count (the thread count is fixed at startup). Returns a DataFrame with one row per run.
 """
 function run_thread_speedup(; populations = ["RP"], threads = [1, 2, 4, 8, 16, 32, 64, 128], num_runs::Int = 5, folder = mktempdir(),
-    configfile = BENCHMARK_CONFIG)
+    configfile = BENCHMARK_CONFIG, mixing = nothing)
     project = dirname(Base.active_project())
     files = String[]
     for n in threads
         out = joinpath(folder, "speedup_$(n)_threads.csv")
-        code = "using GEMSPaper; GEMSPaper._speedup_worker($(repr(populations)), $num_runs, $(repr(out)), $(repr(configfile)))"
+        code = "using GEMSPaper; GEMSPaper._speedup_worker($(repr(populations)), $num_runs, $(repr(out)), $(repr(configfile)), $(repr(mixing)))"
         run(`$(Base.julia_cmd()) --project=$project --threads=$n -e $code`)
         push!(files, out)
     end
@@ -175,8 +182,8 @@ function run_thread_speedup(; populations = ["RP"], threads = [1, 2, 4, 8, 16, 3
 end
 
 # peak memory of one run in a fresh process, written to `out`
-function _peak_memory_worker(population, out, configfile)
-    sim = _benchmark_simulation(configfile; _population_kwargs(population)...)
+function _peak_memory_worker(population, out, configfile, mixing)
+    sim = _benchmark_simulation(configfile, mixing; _population_kwargs(population)...)
     run!(sim)
     rss_sim = Sys.maxrss()
     ResultData(sim)
@@ -189,18 +196,64 @@ function _peak_memory_worker(population, out, configfile)
 end
 
 """
-    run_peak_memory(population = "DE"; threads = Threads.nthreads(), folder = mktempdir(), configfile = BENCHMARK_CONFIG)
+    run_peak_memory(population = "DE"; threads = Threads.nthreads(), folder = mktempdir(), configfile = BENCHMARK_CONFIG,
+        mixing = nothing)
 
 Peak resident memory of one run (simulation and post-processing) of `population` in a fresh
 Julia process, as the RAM a machine needs. Returns a one-row DataFrame.
 """
 function run_peak_memory(population = "DE"; threads::Int = Threads.nthreads(), folder = mktempdir(),
-    configfile = BENCHMARK_CONFIG)
+    configfile = BENCHMARK_CONFIG, mixing = nothing)
     population isa AbstractString && GEMS.obtain_remote_files(population)
     out = joinpath(folder, "peak_memory.csv")
-    code = "using GEMSPaper; GEMSPaper._peak_memory_worker($(repr(population)), $(repr(out)), $(repr(configfile)))"
+    code = "using GEMSPaper; GEMSPaper._peak_memory_worker($(repr(population)), $(repr(out)), $(repr(configfile)), $(repr(mixing)))"
     run(`$(Base.julia_cmd()) --project=$(dirname(Base.active_project())) --threads=$threads -e $code`)
     return CSV.read(out, DataFrame)
+end
+
+# one run of `run_throughput`, written to `out`: warm-up, then wait until all `k` runs are ready
+# (files in `folder`), so that the timed runs (initialization, simulation, post-processing) start together
+function _throughput_worker(population, seed, k, folder, out, configfile, mixing)
+    _warm_up(configfile, mixing)
+    touch(joinpath(folder, "ready_$seed"))
+    deadline = time() + 3600
+    while count(startswith("ready_"), readdir(folder)) < k
+        time() < deadline || error("Not all $k runs of the throughput test got ready within an hour.")
+        sleep(0.2)
+    end
+    start = time()
+    sim = _benchmark_simulation(configfile, mixing; seed = seed, _population_kwargs(population)...)
+    run!(sim)
+    ResultData(sim)
+    CSV.write(out, DataFrame(run = seed, start = start, stop = time()))
+end
+
+"""
+    run_throughput(; population = "RP", layouts = [(1, 128), (2, 64), (4, 32), (8, 16), (16, 8), (32, 4)],
+        folder = mktempdir(), configfile = BENCHMARK_CONFIG, mixing = nothing)
+
+Throughput of `k` simultaneous runs of `population` with `n` threads each, for each `(k, n)` in
+`layouts` (one Julia process per run; the timed runs start together after their warm-up). Returns a
+DataFrame with one row per layout: time from the start of the first to the end of the last run,
+runs per hour, and the median time of a run.
+"""
+function run_throughput(; population = "RP", layouts = [(1, 128), (2, 64), (4, 32), (8, 16), (16, 8), (32, 4)],
+    folder = mktempdir(), configfile = BENCHMARK_CONFIG, mixing = nothing)
+    population isa AbstractString && GEMS.obtain_remote_files(population)
+    project = dirname(Base.active_project())
+    rows = map(layouts) do (k, n)
+        dir = mkpath(joinpath(folder, "throughput_$(k)x$(n)"))
+        procs = map(1:k) do seed
+            code = "using GEMSPaper; GEMSPaper._throughput_worker($(repr(population)), $seed, $k, $(repr(dir)), " *
+                "$(repr(joinpath(dir, "run_$seed.csv"))), $(repr(configfile)), $(repr(mixing)))"
+            run(`$(Base.julia_cmd()) --project=$project --threads=$n -e $code`; wait = false)
+        end
+        foreach(p -> (wait(p); success(p) || error("A run of the throughput test ($k x $n threads) failed.")), procs)
+        t = reduce(vcat, [CSV.read(joinpath(dir, "run_$s.csv"), DataFrame) for s in 1:k])
+        wall = maximum(t.stop) - minimum(t.start)
+        (runs = k, threads = n, wall_time = wall, runs_per_hour = 3600k / wall, median_run_time = median(t.stop .- t.start))
+    end
+    return DataFrame(rows)
 end
 
 """
@@ -494,13 +547,17 @@ end
         speedup_threads = [1, 2, 4, 8, 16, 32, 64, 128],
         speedup_runs = 5,
         peak_memory_population = "DE",
-        configfile = BENCHMARK_CONFIG)
+        configfile = BENCHMARK_CONFIG,
+        mixing = nothing,
+        throughput_layouts = [])
 
-Runs all benchmark-related analyses with `configfile` (`nothing`: GEMS defaults): runtime by population size (with the threads of this
-process), speedup by number of threads (one process per thread count; skipped if `speedup_populations` or
-`speedup_threads` is empty), and the peak memory of one run of `peak_memory_population` in a fresh
-process (skipped if `nothing`). Writes all runs, their summaries, the machine information, and the
-figures.
+Runs all benchmark-related analyses with `configfile` (`nothing`: GEMS defaults) and the municipality
+contact sampling `mixing` (`MUNICIPALITY_MIXING`, e.g. `:uniform`; `nothing`: as in the config): runtime by
+population size (with the threads of this process), speedup by number of threads (one process per thread
+count; skipped if `speedup_populations` or `speedup_threads` is empty), the peak memory of one run of
+`peak_memory_population` in a fresh process (skipped if `nothing`), and the throughput of simultaneous
+runs of RP for `throughput_layouts` (`run_throughput`; skipped if empty). Writes all runs, their summaries,
+the machine information, and the figures.
 
 If `folder` is `nothing`, a new result folder is created, with `folder_tag`
 appended to its timestamp-based name (see `result_folder`).
@@ -515,24 +572,28 @@ function benchmark(;
     speedup_threads = [1, 2, 4, 8, 16, 32, 64, 128],
     speedup_runs::Int = 5,
     peak_memory_population = "DE",
-    configfile = BENCHMARK_CONFIG)
+    configfile = BENCHMARK_CONFIG,
+    mixing = nothing,
+    throughput_layouts = [])
 
     # create result folder if not passed
     isnothing(folder) ? folder = result_folder(folder_tag) : nothing
 
     CSV.write(joinpath(folder, "benchmark_machine.csv"),
-        hcat(machine_info(), DataFrame(config = something(configfile, "GEMS defaults"))))
+        hcat(machine_info(), DataFrame(config = something(configfile, "GEMS defaults"),
+            mixing = isnothing(mixing) ? "as in the config" : string(mixing))))
 
     # runtime by population size
     runs = run_sims(populations = populations, synthetic_sizes = synthetic_sizes, num_runs = num_runs,
-        configfile = configfile)
+        configfile = configfile, mixing = mixing)
     CSV.write(joinpath(folder, "benchmark_runs.csv"), runs)
     CSV.write(joinpath(folder, "benchmark_summary.csv"), summarize_benchmarks(runs))
 
     # speedup by number of threads
     if !isempty(speedup_populations) && !isempty(speedup_threads)
         speedup = run_thread_speedup(populations = speedup_populations, threads = speedup_threads,
-            num_runs = speedup_runs, folder = mkpath(joinpath(folder, "thread_speedup")), configfile = configfile)
+            num_runs = speedup_runs, folder = mkpath(joinpath(folder, "thread_speedup")), configfile = configfile,
+            mixing = mixing)
         CSV.write(joinpath(folder, "benchmark_speedup_runs.csv"), speedup)
         CSV.write(joinpath(folder, "benchmark_speedup_summary.csv"), summarize_benchmarks(speedup))
     end
@@ -541,7 +602,14 @@ function benchmark(;
     if !isnothing(peak_memory_population)
         CSV.write(joinpath(folder, "benchmark_peak_memory.csv"),
             run_peak_memory(peak_memory_population, folder = mkpath(joinpath(folder, "peak_memory")),
-                configfile = configfile))
+                configfile = configfile, mixing = mixing))
+    end
+
+    # throughput of simultaneous runs (RP)
+    if !isempty(throughput_layouts)
+        CSV.write(joinpath(folder, "benchmark_throughput.csv"),
+            run_throughput(layouts = throughput_layouts, folder = mkpath(joinpath(folder, "throughput")),
+                configfile = configfile, mixing = mixing))
     end
 
     replot_benchmarks(folder)
