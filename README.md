@@ -88,7 +88,7 @@ All simulations use fixed random seeds ([Section 3](#3-overview-examples-code-an
 
 | Machine | Hardware | Julia | Threads (`JULIA_NUM_THREADS`) | Used for |
 |---|---|---|---|---|
-| Server | AMD EPYC 9575F (64 cores, 128 threads), 755 GB DDR5 RAM (5200 MT/s, CL52), NVMe SSD | TODO (1.12?) | TODO | TODO: all examples? performance benchmark (Sec. 3.3) |
+| Server | AMD EPYC 9575F (64 cores, 128 threads), 755 GB DDR5 RAM (5200 MT/s, CL52), NVMe SSD | 1.12.5 | 128 | performance benchmark (Sec. 3.3, [5.5](#55-performance-benchmark-sec-33-fig-17)); TODO: other examples? |
 | Desktop | Intel i9-14900K, 128 GB DDR5 RAM, 4 TB NVMe SSD | TODO (1.12?) | TODO | desktop runtime of the national model (Sec. 3.3) |
 
 ### Drawn figures
@@ -130,7 +130,7 @@ This writes a TIFF of the same name next to every PNG (LZW compression, 300 dpi,
 | Fig 13B (code listing) | [sc_household_isolation_screenshot_file.jl](src/sc_household_isolation_screenshot_file.jl) | GEMS defaults | on-the-fly, 100,000 | 365 d | 1 per scenario / none (random) |
 | Sec. 3.2.2 Parameter sweep (Fig 15) | [sc_sweeping.jl](src/sc_sweeping.jl) → `scenario_sweeping()` | reference model | SL | 365 d | 41 × 41 grid × 5 / 1–8405 |
 | Sec. 3.2.3 Multi-criteria evaluation (Fig 16, Tab 2) | [sc_testing.jl](src/sc_testing.jl) → `scenario_testing()` | reference model | NRW | 365 d | 11 per scenario / 0–32 |
-| Sec. 3.3 Performance (Fig 17) | [benchmarking.jl](src/benchmarking.jl) → `benchmark()` | reference model | 16 states + DE; on-the-fly 0.1–50 M | 365 d | 11 per population (median) / 1–11 |
+| Sec. 3.3 Performance (Fig 17) | [benchmarking.jl](src/benchmarking.jl) → `benchmark()` | reference model | 16 states + DE; on-the-fly 0.1–50 M | 365 d | 7 per population (median) / 1–7 |
 
 ## 4. Reference model (COVID-19, wild type, first wave 2020)
 
@@ -457,12 +457,20 @@ Code: [benchmarking.jl](src/benchmarking.jl). Config: reference model. `benchmar
 
 Protocol:
 
-- **Runtime by population size:** 16 German states and Germany, plus on-the-fly populations of 0.1, 1, 5, 10, 20, and 50 million agents. The population files are downloaded and both population paths (population model and on-the-fly) are run once for compilation before anything is timed. Then 11 runs per population (random seeds 1–11), all with the threads of the running Julia process. Each run times three stages separately: initialization (reading population and settings files up to the ready simulation), simulation (`run!`), and post-processing (`ResultData` with all analyses). Post-processing with the `LightRD` style (fewer analyses) is timed separately and only reported in the summary. Each run also records the number of infections, the mean infection duration (exposure to recovery, as in the GEMS infection duration plot), compile time, garbage collection time, allocated memory, and the live heap after a full garbage collection, once after the simulation and once after post-processing. Fig 17 shows medians with interquartile ranges.
-- **Speedup by number of threads:** RP, 5 runs each with 1, 2, 4, 8, 16, 32, 64, and 128 threads, in one Julia process per thread count.
+- **Runtime by population size:** 16 German states and Germany, plus on-the-fly populations of 0.1, 1, 5, 10, 20, and 50 million agents. The population files are downloaded and both population paths (population model and on-the-fly) are run once for compilation before anything is timed. Then `num_runs` runs per population (random seeds 1 to `num_runs`), all with the threads of the running Julia process. Each run times three stages separately: initialization (reading population and settings files up to the ready simulation), simulation (`run!`), and post-processing (`ResultData` with all analyses). Post-processing with the `LightRD` style (fewer analyses) is timed separately and only reported in the summary. Each run also records the number of infections, the mean infection duration (exposure to recovery, as in the GEMS infection duration plot), compile time, garbage collection time, allocated memory, and the live heap after a full garbage collection, once after the simulation and once after post-processing. Fig 17 shows medians with interquartile ranges.
+- **Speedup by number of threads:** RP, `speedup_runs` runs each with 1, 2, 4, 8, 16, 32, 64, and 128 threads, in one Julia process per thread count.
 - **Peak memory:** maximum resident set size of one run of Germany (simulation and post-processing) in a fresh Julia process, i.e., the RAM a machine needs.
 - **Throughput (optional):** `throughput_layouts = [(k, n), …]` runs k simulations of RP with n threads each at the same time (one Julia process each, timed runs start together after their warm-up) and records the time until all are done and the runs per hour (`benchmark_throughput.csv`), e.g. 1 × 128, 4 × 32, 32 × 4 threads.
 
 Outputs: `benchmark_machine.csv` (hardware, Julia version, GEMS version with repository, branch and tree from the Manifest, commit of this repository, threads, config), `benchmark_runs.csv` and `benchmark_summary.csv` (all runs; median and interquartile range per population), `benchmark_speedup_runs.csv` and `benchmark_speedup_summary.csv`, `benchmark_peak_memory.csv`, `Fig_17_benchmarks.png` (A–C: runtime of each stage by population size, D: speedup by number of threads; text width), and `benchmarks_per_agent.png` (runtime per million agents). `replot_benchmarks(folder)` redraws the figures from the CSV files; `replot_benchmarks(folder; on_the_fly = false)` leaves out the on-the-fly populations.
+
+Runs of the paper (server, 128 threads, [Section 2](#2-reproducing-the-results)), each in its own result folder:
+
+| Run | Call |
+|---|---|
+| Reference model (Fig 17) | `benchmark(num_runs = 7, speedup_runs = 3)` |
+| Reference model with uniform municipality sampling, throughput | `benchmark(mixing = :uniform, num_runs = 7, speedup_runs = 3, throughput_layouts = [(1, 128), (2, 64), (4, 32), (8, 16), (16, 8), (32, 4)])` |
+| GEMS defaults (comparison) | `benchmark(configfile = nothing, num_runs = 5, speedup_runs = 3, peak_memory_population = nothing)` |
 
 ## 6. Population analyses and validation
 
