@@ -200,7 +200,7 @@ end
         mixing = nothing)
 
 Peak resident memory of one run (simulation and post-processing) of `population` in a fresh
-Julia process, as the RAM a machine needs. Returns a one-row DataFrame.
+Julia process. Not the RAM a run needs: with ample free memory, the garbage collector runs less often (see the live heap of `run_sims`). Returns a one-row DataFrame.
 """
 function run_peak_memory(population = "DE"; threads::Int = Threads.nthreads(), folder = mktempdir(),
     configfile = BENCHMARK_CONFIG, mixing = nothing)
@@ -353,20 +353,44 @@ function _stage_panel(d, stage, title, color, xlims, ylims; legend = false, xlab
 end
 
 """
-    plot_benchmarks(summary; speedup = nothing, physical_cores = missing, on_the_fly = true)
+    plot_benchmarks(summary; speedup = nothing, physical_cores = missing, on_the_fly = true,
+        uniform = nothing, uniform_speedup = nothing)
 
-Panels A–C: runtime of each stage against the population size (log-log, shared axes; median,
-interquartile range, and the log-log slope of the population models). Panel D: `plot_thread_speedup`
-if `speedup` is given. Requires the output of `summarize_benchmarks`.
+Panels of the runtime of each stage against the population size (log-log, shared axes; median,
+interquartile range, and the log-log slope of the population models), and of the speedup
+(`plot_thread_speedup`) if `speedup` is given. With the runs of uniform municipality sampling
+(`uniform`, `uniform_speedup`), a 3 x 2 grid: initialization, simulation with age-based and with
+uniform sampling, post-processing, speedup, and efficiency (`plot_thread_efficiency`). Requires the
+output of `summarize_benchmarks`.
 """
-function plot_benchmarks(summary::DataFrame; speedup = nothing, physical_cores = missing, on_the_fly::Bool = true)
+function plot_benchmarks(summary::DataFrame; speedup = nothing, physical_cores = missing, on_the_fly::Bool = true,
+    uniform = nothing, uniform_speedup = nothing)
     d = _select_populations(summary, on_the_fly)
+    u = isnothing(uniform) ? nothing : _select_populations(uniform, on_the_fly)
     ys = vcat([vcat(d[!, "$(s)_q25"], d[!, "$(s)_q75"]) for (s, _, _) in _STAGES]...)
+    isnothing(u) || append!(ys, u.simulation_time_q25, u.simulation_time_q75)
     xlims = (minimum(d.pop_size) / 1.4, maximum(d.pop_size) * 1.4)
     ylims = (minimum(ys) / 1.6, maximum(ys) * 1.8)
-    grid = !isnothing(speedup)
+
+    # 3x2 at page width: runtime panels and, below the simulation panels, speedup and efficiency
+    if !isnothing(u) && !isnothing(speedup)
+        (init, _, ci), (sim, _, cs), (post, _, cp) = _STAGES
+        ps = [
+            _stage_panel(d, init, "A) Initialization", ci, xlims, ylims; legend = true, xlabel = ""),
+            _stage_panel(d, sim, "B) Simulation, age-based sampling", cs, xlims, ylims; xlabel = "", ylabel = ""),
+            _stage_panel(u, sim, "C) Simulation, uniform sampling", cs, xlims, ylims; xlabel = "", ylabel = ""),
+            _stage_panel(d, post, "D) Post-processing", cp, xlims, ylims),
+            plot_thread_speedup(speedup; physical_cores = physical_cores, on_the_fly = on_the_fly,
+                uniform = uniform_speedup, title = "E) Speedup by threads", legend = false),
+            plot_thread_efficiency(speedup; physical_cores = physical_cores, on_the_fly = on_the_fly,
+                uniform = uniform_speedup, title = "F) Efficiency (speedup per thread)", legend = :topright)]
+        foreach(p -> (panel_title!(p, 2.0, 1.75); plot!(p, top_margin = 5mm)), ps)
+        return plot(ps..., layout = (2, 3), size = (100FIG_FULL_WIDTH_IN, 500), dpi = FIG_DPI,
+            left_margin = 3mm, right_margin = 2mm)
+    end
 
     # axis titles only where the neighbouring panel does not repeat them
+    grid = !isnothing(speedup)
     ps = [_stage_panel(d, s, "$('A' + i - 1)) $title", color, xlims, ylims;
             legend = i == 1,
             xlabel = grid && i <= 2 ? "" : "Population size",
@@ -384,78 +408,34 @@ function plot_benchmarks(summary::DataFrame; speedup = nothing, physical_cores =
     return plot(ps..., layout = (2, 2), size = (100FIG_TEXT_WIDTH_IN, 500), dpi = FIG_DPI, right_margin = 2mm)
 end
 
-# TEMPORARY: single-panel alternative to `plot_benchmarks` for comparison; delete once the figure is decided
-function plot_benchmarks_single_panel(summary::DataFrame; on_the_fly::Bool = true)
-    d = _select_populations(summary, on_the_fly)
-    stage_cols = ["$(s)_median" for (s, _, _) in _STAGES]
-    ymin = minimum(minimum(d[!, c]) for c in stage_cols)
-    ymax = maximum(maximum(d[!, c]) for c in stage_cols)
-    p = plot(;
-        xscale = :log10, yscale = :log10,
-        xticks = _decade_ticks(minimum(d.pop_size), maximum(d.pop_size), _size_label),
-        yticks = _decade_ticks(ymin, ymax, _seconds_label), ylims = (ymin / 1.5, ymax * 2.5),
-        xlabel = "Population size", ylabel = "Runtime (s)",
-        title = "Runtime by population size",
-        legend = :topleft, size = (375, 280),
-        _bench_style()...)
-
-    # the three stages of each population joined by a grey line
-    for r in eachrow(d)
-        y = [r[c] for c in stage_cols]
-        plot!(p, [r.pop_size, r.pop_size], [minimum(y), maximum(y)], color = :gray70, linewidth = 1, label = "")
-    end
-
-    for (s, label, color) in _STAGES
-        for (type, filled) in (("Gesyland", true), ("Synthetic", false))
-            g = d[d.type .== type, :]
-            nrow(g) == 0 && continue
-            y = g[!, "$(s)_median"]
-            scatter!(p, g.pop_size, y; _BENCH_MARKER...,
-                yerror = (y .- g[!, "$(s)_q25"], g[!, "$(s)_q75"] .- y),
-                markercolor = filled ? color : :white,
-                markerstrokecolor = color, linecolor = color,
-                label = (filled || !any(d.type .== "Gesyland")) ? label : "")
-        end
-    end
-    _fill_legend!(p, d)
-
-    # label Germany
-    de = d[d.model .== "DE", :]
-    if nrow(de) > 0
-        annotate!(p, de.pop_size[1] / 1.1, de.simulation_time_median[1] * 1.6, text("Germany", FIG_SMALL_FONTSIZE, FIG_FONT, :right))
-    end
-    return p
-end
-
 """
-    plot_thread_speedup(summary; physical_cores = missing, on_the_fly = true, title = "Speedup by number of threads")
+    plot_thread_speedup(summary; physical_cores = missing, on_the_fly = true, uniform = nothing,
+        title = "Speedup by number of threads", legend = :topleft)
 
 Speedup of each stage (colour) against the number of threads for each population (population
 models filled and solid, on-the-fly populations open and dashed), with the linear speedup and, if
-given, a vertical line at the number of physical cores. Requires the output of
-`summarize_benchmarks` for runs with several thread counts.
+given, a vertical line at the number of physical cores and the simulation stage of the runs with
+uniform municipality sampling (`uniform`, dashed). Requires the output of `summarize_benchmarks` for
+runs with several thread counts.
 """
 function plot_thread_speedup(summary::DataFrame; physical_cores = missing, on_the_fly::Bool = true,
-    title = "Speedup by number of threads")
+    uniform = nothing, title = "Speedup by number of threads", legend = :topleft)
     summary = _select_populations(summary, on_the_fly)
     threads = sort(unique(summary.threads))
     p = plot(;
         xscale = :log2, yscale = :log2,
         xticks = (threads, string.(threads)), yticks = (threads, string.(threads)),
         xlabel = "Threads", ylabel = "Speedup factor", title = title,
-        legend = :topleft, size = (375, 280),
+        legend = legend, size = (375, 280),
         _bench_style()...)
-    # reference lines labelled directly, in the free space below the linear speedup
+    # reference lines labelled directly: "linear" left of the cores at the top, the cores between
+    # the simulation and the other stages
     n = maximum(threads)
     plot!(p, threads, threads, linestyle = :dot, color = :gray, label = "")
-    annotate!(p, n / 1.05, n / 2.1, text("linear", FIG_SMALL_FONTSIZE, FIG_FONT, :gray, :right))
-    if !ismissing(physical_cores) && physical_cores < n
-        vline!(p, [physical_cores], color = :black, linestyle = :dashdot, linewidth = 1, label = "")
-        annotate!(p, physical_cores * 1.08, n / 3.2, text("$physical_cores cores", FIG_SMALL_FONTSIZE, FIG_FONT, :left))
-    end
-    for (_, label, color) in _STAGES
-        plot!(p, [NaN], [NaN], color = color, linewidth = 1.5, label = label)
-    end
+    annotate!(p, n / 2.3, n / 1.05, text("linear", FIG_SMALL_FONTSIZE, FIG_FONT, :gray, :right, :top))
+    _cores_line!(p, physical_cores, n, 2.5)
+    _stage_legend!(p)
+    _uniform_lines!(p, uniform, on_the_fly; efficiency = false)
 
     # one marker shape per population, filled for population models and open for on-the-fly
     shapes = [:circle, :rect, :diamond, :utriangle, :dtriangle]
@@ -474,6 +454,64 @@ function plot_thread_speedup(summary::DataFrame; physical_cores = missing, on_th
         length(groups) > 1 && plot!(p, [NaN], [NaN]; style..., color = :gray, markercolor = filled ? :gray : :white,
             markerstrokecolor = :gray, label = name)
     end
+    return p
+end
+
+# vertical line at the number of physical cores, labelled left of it at height `y`
+function _cores_line!(p, physical_cores, n, y)
+    (ismissing(physical_cores) || physical_cores >= n) && return p
+    vline!(p, [physical_cores], color = :black, linestyle = :dashdot, linewidth = 1, label = "")
+    annotate!(p, physical_cores / 1.1, y, text("$physical_cores cores", FIG_SMALL_FONTSIZE, FIG_FONT, :right))
+end
+
+# legend entries for the stage colours
+_stage_legend!(p) = foreach(((_, label, color),) -> plot!(p, [NaN], [NaN]; _BENCH_MARKER..., marker = :circle,
+    color = color, linewidth = 1.5, markercolor = color, markerstrokecolor = color, label = label), _STAGES)
+
+# simulation stage of the runs with uniform municipality sampling (dashed): speedup, or efficiency
+# (speedup per thread)
+function _uniform_lines!(p, uniform, on_the_fly; efficiency::Bool)
+    isnothing(uniform) && return p
+    color = _STAGES[2][3]
+    for g in groupby(sort(_select_populations(uniform, on_the_fly), :threads), :model)
+        speedup = g.simulation_time_median[argmin(g.threads)] ./ g.simulation_time_median
+        plot!(p, g.threads, efficiency ? speedup ./ g.threads : speedup; _BENCH_MARKER..., marker = :circle,
+            linestyle = :dash, linewidth = 1, color = color, markercolor = :white, markerstrokecolor = color, label = "")
+    end
+    plot!(p, [NaN], [NaN]; _BENCH_MARKER..., marker = :circle, color = color, linestyle = :dash, linewidth = 1.5,
+        markercolor = :white, markerstrokecolor = color, label = "Simulation, uniform")
+end
+
+"""
+    plot_thread_efficiency(summary; physical_cores = missing, on_the_fly = true, uniform = nothing,
+        title = "Efficiency", legend = false)
+
+Efficiency (speedup per thread) of each stage against the number of threads, as in
+`plot_thread_speedup`, with the simulation stage of the runs with uniform municipality sampling
+(`uniform`, dashed) if given.
+"""
+function plot_thread_efficiency(summary::DataFrame; physical_cores = missing, on_the_fly::Bool = true,
+    uniform = nothing, title = "Efficiency", legend = false)
+    summary = _select_populations(summary, on_the_fly)
+    threads = sort(unique(summary.threads))
+    p = plot(;
+        xscale = :log2, xticks = (threads, string.(threads)),
+        ylims = (0, 1.05), yticks = (0:0.25:1, ["0%", "25%", "50%", "75%", "100%"]),
+        xlabel = "Threads", ylabel = "Efficiency", title = title,
+        legend = legend, size = (375, 280),
+        _bench_style()...)
+    _cores_line!(p, physical_cores, maximum(threads), 0.5)
+    _stage_legend!(p)
+    for g in groupby(sort(summary, :threads), :model)
+        filled = g.type[1] == "Gesyland"
+        for (s, _, color) in _STAGES
+            col = "$(s)_median"
+            plot!(p, g.threads, g[argmin(g.threads), col] ./ g[!, col] ./ g.threads; _BENCH_MARKER..., marker = :circle,
+                linestyle = filled ? :solid : :dash, linewidth = 1, color = color,
+                markercolor = filled ? color : :white, markerstrokecolor = color, label = "")
+        end
+    end
+    _uniform_lines!(p, uniform, on_the_fly; efficiency = true)
     return p
 end
 
@@ -509,28 +547,24 @@ function plot_runtime_per_agent(summary::DataFrame; on_the_fly::Bool = true)
 end
 
 """
-    replot_benchmarks(folder; on_the_fly = true)
+    replot_benchmarks(folder; on_the_fly = true, uniform_folder = nothing)
 
 Draws the benchmark figures from the CSV files that `benchmark()` wrote to `folder`, without
 running anything: `Fig_17_benchmarks.png` (`save_figure`; with the speedup panel if its summary
-exists), `benchmarks_per_agent.png`, and, temporarily, `benchmarks_single_panel.png`.
+exists, and as the 3 x 2 grid of `plot_benchmarks` with the runs of uniform municipality sampling in
+`uniform_folder`) and `benchmarks_per_agent.png`.
 """
-function replot_benchmarks(folder; on_the_fly::Bool = true)
-    summary = CSV.read(joinpath(folder, "benchmark_summary.csv"), DataFrame)
-    machine_file = joinpath(folder, "benchmark_machine.csv")
-    machine = isfile(machine_file) ? CSV.read(machine_file, DataFrame) : DataFrame()
+function replot_benchmarks(folder; on_the_fly::Bool = true, uniform_folder = nothing)
+    read_csv(dir, name) = (f = joinpath(dir, name); isfile(f) ? CSV.read(f, DataFrame) : nothing)
+    summary = read_csv(folder, "benchmark_summary.csv")
+    machine = something(read_csv(folder, "benchmark_machine.csv"), DataFrame())
     cores = hasproperty(machine, :physical_cores) ? machine.physical_cores[1] : missing
-    speedup_file = joinpath(folder, "benchmark_speedup_summary.csv")
-    speedup = isfile(speedup_file) ? CSV.read(speedup_file, DataFrame) : nothing
-    save_figure(plot_benchmarks(summary; speedup = speedup, physical_cores = cores, on_the_fly = on_the_fly),
+    uniform = isnothing(uniform_folder) ? nothing : read_csv(uniform_folder, "benchmark_summary.csv")
+    uniform_speedup = isnothing(uniform_folder) ? nothing : read_csv(uniform_folder, "benchmark_speedup_summary.csv")
+    save_figure(plot_benchmarks(summary; speedup = read_csv(folder, "benchmark_speedup_summary.csv"),
+            physical_cores = cores, on_the_fly = on_the_fly, uniform = uniform, uniform_speedup = uniform_speedup),
         :benchmarks, folder)
     png(set_text_size!(plot_runtime_per_agent(summary; on_the_fly = on_the_fly)), joinpath(folder, "benchmarks_per_agent.png"))
-
-    # TEMPORARY: single-panel alternative, see `plot_benchmarks_single_panel`
-    p_single = plot_benchmarks_single_panel(summary; on_the_fly = on_the_fly)
-    isnothing(speedup) || (p_single = plot(p_single, plot_thread_speedup(speedup; physical_cores = cores, on_the_fly = on_the_fly),
-        layout = (1, 2), size = (100FIG_FULL_WIDTH_IN, 280), dpi = FIG_DPI, left_margin = 3mm, bottom_margin = 3mm))
-    png(set_text_size!(p_single), joinpath(folder, "benchmarks_single_panel.png"))
 end
 
 
